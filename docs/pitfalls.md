@@ -507,6 +507,14 @@ but POSIX makes everything after `=` the header, so FreeBSD's `ps` printed one `
 ",ppid=" and every parent lookup came back empty. Give each column its own `-o` (`-o pid= -o ppid=`)
 when a header is renamed or blanked.
 
+**FreeBSD nightly treated console programs as if they never ran.** PTY capture is Linux/macOS-only:
+on FreeBSD the kernel can discard unread terminal output when the session leader exits, so short
+fixture scripts produced empty captures and `craft-anything-ai` rebuild tests failed. Use the same
+pipe-backed capture path as Windows there (still refuse typed input / watched paths). Separately,
+`self_cli_path` must walk several ancestors for `craft-anything-cli`, not only `deps/`'s parent:
+Cargo can keep unit-test binaries under `target/<profile>/build/<crate>/<hash>/out/`, so OpenCode
+builder checks reported the helper missing when they only looked one directory up.
+
 ## Design
 
 **A source inventory limit came after expansion.** Taking five thousand names after collecting

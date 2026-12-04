@@ -16,8 +16,9 @@
 //! On Windows there is no terminal to render into: the program runs through [`crate::process`]
 //! (its Job Object ends every process in it on timeout, cancel or drop) and its output is read
 //! through pipes, which the result says; scripted events and watched files need the terminal
-//! capture and are refused there. On other hosts (FreeBSD) [`capture`] returns a clear error
-//! rather than pretending.
+//! capture and are refused there. On FreeBSD (and other non-Linux/macOS Unix) the kernel can
+//! discard unread PTY output when the session leader exits, so short programs lost their output
+//! under a real terminal; those hosts use the same pipe path as Windows instead of failing.
 #![cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code, unused_imports))]
 
 use crate::process::Cancel;
@@ -320,12 +321,12 @@ pub fn capture(spec: Spec, cancel: Cancel) -> Result<Capture, ToolError> {
     piped::capture(spec, cancel)
 }
 
-/// Elsewhere capture is unavailable: on FreeBSD the kernel discards output the reader has not
-/// read yet when the program (the session leader) exits, so a short program's output was lost.
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn capture(_spec: Spec, _cancel: Cancel) -> Result<Capture, ToolError> {
-    Err(ToolError::new(ErrorCode::FeatureMissing, "Process capture is only available on Linux and macOS.")
-        .with_remediation("Run the capture on a Linux or macOS host."))
+/// Elsewhere (FreeBSD and other non-Linux/macOS Unix): through pipes, like Windows. A PTY would
+/// drop unread output when the session leader exits, so short console programs looked like they
+/// never ran.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn capture(spec: Spec, cancel: Cancel) -> Result<Capture, ToolError> {
+    piped::capture(spec, cancel)
 }
 
 /// Run a program that crashes without a real console (it asks the console for its size, which
@@ -502,16 +503,22 @@ mod console_tests {
     }
 }
 
-/// A capture without a terminal: the program's output read through pipes. Its Job Object ends
-/// every process it started when the run ends, times out or is cancelled.
-#[cfg(any(windows, test))]
+/// A capture without a terminal: the program's output read through pipes. On Windows its Job
+/// Object (elsewhere its process group) ends every process it started when the run ends, times
+/// out or is cancelled.
+#[cfg(any(windows, all(unix, not(any(target_os = "linux", target_os = "macos"))), test))]
 mod piped {
     use super::*;
     use crate::process::Process;
     use serde_json::Value;
 
     /// Why a capture on this host has no terminal, recorded with every result.
+    #[cfg(windows)]
     pub const NO_TERMINAL: &str = "There's no terminal capture on Windows: the output was read through pipes, so a program that draws a full-screen terminal interface or colours its output looks different, and its error output follows its normal output instead of being interleaved.";
+
+    /// FreeBSD and similar: a PTY drops unread output when the session leader exits.
+    #[cfg(not(windows))]
+    pub const NO_TERMINAL: &str = "There's no reliable terminal capture on this host: unread output can be discarded when a short program exits, so the output was read through pipes instead. A program that draws a full-screen terminal interface or colours its output looks different, and its error output follows its normal output instead of being interleaved.";
 
     pub fn capture(spec: Spec, cancel: Cancel) -> Result<Capture, ToolError> {
         if !spec.events.is_empty() || !spec.observation_paths.is_empty() {
@@ -556,6 +563,14 @@ mod piped {
         };
         let output_bytes = stdout.len().saturating_add(stderr.len());
         let text = [stdout, stderr].into_iter().filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join("\n");
+        let cleanup = if cfg!(windows) {
+            Limitation {
+                code: "job_object".into(),
+                message: "Every process the program started was ended with its Job Object, which the system empties when the run ends.".into(),
+            }
+        } else {
+            Limitation { code: "process_group".into(), message: "Every process the program started was ended with its process group when the run ends.".into() }
+        };
         Ok(Capture {
             manifest: Manifest {
                 platform: std::env::consts::OS.into(),
@@ -584,13 +599,7 @@ mod piped {
             settlement: Settlement { status: if reason == "exited" { "settled".into() } else { "still_running".into() } },
             filesystem: None,
             cleanup: Cleanup { process_group: "verified".into(), temporary_root: "none" },
-            limitations: vec![
-                Limitation { code: "no_terminal".into(), message: NO_TERMINAL.into() },
-                Limitation {
-                    code: "job_object".into(),
-                    message: "Every process the program started was ended with its Job Object, which the system empties when the run ends.".into(),
-                },
-            ],
+            limitations: vec![Limitation { code: "no_terminal".into(), message: NO_TERMINAL.into() }, cleanup],
             still_unknown: Vec::new(),
             truncated,
         })
@@ -616,6 +625,42 @@ mod piped {
             assert_eq!(screen("a\r\nb  \r\nhalf\rdone\n\n\n", 24), ["a", "b", "done"]);
             assert_eq!(screen("1\n2\n3\n4\n", 2), ["3", "4"]);
             assert!(screen("", 24).is_empty());
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn a_unix_program_is_captured_through_pipes() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let program = dir.path().join("say-hi");
+            std::fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"${CRAFT_TEST_WORD:-hi}\"\n").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let spec = |args: Vec<OsString>, timeout_ms: u64| Spec {
+                executable: program.clone().into(),
+                args,
+                cwd: Some(dir.path().to_path_buf()),
+                env: vec![("CRAFT_TEST_WORD".into(), "first".into())],
+                terminal: Terminal::default(),
+                events: Vec::new(),
+                timeout: Duration::from_millis(timeout_ms),
+                idle_timeout: Duration::from_millis(timeout_ms),
+                settle: Duration::ZERO,
+                finalization: Duration::ZERO,
+                observation_paths: Vec::new(),
+                limits: Limits::default(),
+                sandbox: SandboxRequest::Off,
+            };
+            let never: Cancel = std::sync::Arc::new(|| false);
+            let c = capture(spec(Vec::new(), 10_000), never.clone()).unwrap();
+            assert_eq!((c.exit.reason.as_str(), c.exit.code), ("exited", Some(0)));
+            assert_eq!(c.terminal.lines, ["first"]);
+            assert_eq!(c.manifest.pty_backend, "pipes");
+            assert!(c.limitations.iter().any(|l| l.code == "no_terminal"));
+            assert!(c.limitations.iter().any(|l| l.code == "process_group"));
+            let mut with_input = spec(Vec::new(), 5000);
+            with_input.events.push(Event { at_ms: 10, kind: EventKind::Input { data: b"y\n".to_vec(), sensitive: false } });
+            assert_eq!(capture(with_input, never).unwrap_err().code, ErrorCode::FeatureMissing, "typed input needs a terminal");
         }
 
         #[test]
