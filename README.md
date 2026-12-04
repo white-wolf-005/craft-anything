@@ -253,7 +253,8 @@ only takes it off the list.
 > [docs/STATUS.md](docs/STATUS.md) has the detail and how each part was checked,
 > [docs/tool-status.md](docs/tool-status.md) the tool-by-tool checklist,
 > [docs/ROADMAP.md](docs/ROADMAP.md) the plan, item by item, and
-> [docs/REPO_OWNERSHIP.md](docs/REPO_OWNERSHIP.md) who administers this copy. Please file issues, or tell us what
+> [docs/REPO_OWNERSHIP.md](docs/REPO_OWNERSHIP.md) who administers this copy
+> (including how pull requests should land on `main`). Please file issues, or tell us what
 > broke on [Discord](https://discord.gg/artcraft).
 
 **Responsible use.** Use Craft Anything on software you own or are allowed to examine. It never
