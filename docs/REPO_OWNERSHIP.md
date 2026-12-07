@@ -18,5 +18,10 @@ Prefer one coherent change per branch. Open a pull request into `main`, wait for
 any checks you care about, then merge from the GitHub UI as the repo owner
 (`white-wolf-005`) so the merge is attributed to that account rather than a bot.
 
+Prefer **Squash and merge** (not “Create a merge commit”). Squash puts the PR’s
+commit message—including any `Co-authored-by` trailers—onto the single commit
+that lands on `main`. A merge commit often keeps those trailers only on the
+branch tip, which GitHub achievements may not count the same way.
+
 Small documentation fixes are welcome when they make ownership, status, or
 roadmap links easier to find from the README.
