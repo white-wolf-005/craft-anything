@@ -283,7 +283,9 @@ pub fn cli_file_name() -> String {
 }
 
 /// Absolute path of the installed `craft-anything-cli`: this executable when it is the CLI, else
-/// a sibling of this executable (the desktop app ships next to it), else the first one on `PATH`.
+/// beside this executable or under a Cargo profile directory above it (the desktop app ships next
+/// to it; test binaries live under `deps/` or deeper `build/…/out/` trees), else the first one on
+/// `PATH`.
 pub fn self_cli_path() -> Option<PathBuf> {
     // The prefix is dropped from the path found, not from this executable's: a sibling is longer,
     // and only its own length says whether it still fits without the prefix.
@@ -292,24 +294,30 @@ pub fn self_cli_path() -> Option<PathBuf> {
 
 fn find_cli() -> Option<PathBuf> {
     let name = cli_file_name();
-    if let Some(exe) = std::env::current_exe().ok().map(|p| std::fs::canonicalize(&p).unwrap_or(p)) {
-        if exe.file_name().is_some_and(|n| n == name.as_str()) {
-            return Some(exe);
-        }
-        if let Some(dir) = exe.parent() {
-            let sib = dir.join(&name);
-            if is_executable(&sib) {
-                return Some(sib);
-            }
-            // test binaries live in target/<profile>/deps; the CLI is one level up
-            if let Some(up) = dir.parent().map(|d| d.join(&name))
-                && is_executable(&up)
-            {
-                return Some(up);
-            }
-        }
+    if let Some(exe) = std::env::current_exe().ok().map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        && let Some(found) = cli_beside_or_above(&exe, &name)
+    {
+        return Some(found);
     }
     which("craft-anything-cli")
+}
+
+/// `name` when `exe` is that program, else the same name in `exe`'s directory or an ancestor
+/// (at most eight levels): covers `target/<profile>/deps/` and deeper layouts such as
+/// `target/<profile>/build/<crate>/<hash>/out/` seen on some hosts' test runners.
+fn cli_beside_or_above(exe: &Path, name: &str) -> Option<PathBuf> {
+    if exe.file_name().is_some_and(|n| n == name) {
+        return Some(exe.to_path_buf());
+    }
+    let mut dir = exe.parent()?;
+    for _ in 0..8 {
+        let candidate = dir.join(name);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+        dir = dir.parent()?;
+    }
+    None
 }
 
 /// `path` without the `\\?\` prefix `canonicalize` adds on Windows, so clients that can't start
@@ -787,5 +795,26 @@ mod tests {
         assert!(which_in("tool", Some(dir.path().as_os_str().to_owned())).is_empty());
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(which_in("tool", Some(dir.path().as_os_str().to_owned())), vec![p]);
+    }
+
+    /// FreeBSD CI's test runner kept unit-test binaries under `build/<crate>/<hash>/out/`, where
+    /// looking only one directory up never reaches `target/<profile>/craft-anything-cli`.
+    #[cfg(unix)]
+    #[test]
+    fn cli_is_found_above_a_deep_test_binary_layout() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("debug");
+        let out = profile.join("build/craft-anything-ai/55020e325e1f0d86/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let cli = profile.join("craft-anything-cli");
+        std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let test_bin = out.join("craft_anything_ai-55020e325e1f0d86");
+        std::fs::write(&test_bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&test_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(cli_beside_or_above(&test_bin, "craft-anything-cli").as_deref(), Some(cli.as_path()));
+        assert_eq!(cli_beside_or_above(&profile.join("deps").join("unit_test"), "craft-anything-cli").as_deref(), Some(cli.as_path()));
+        assert!(cli_beside_or_above(&test_bin, "missing-cli").is_none());
     }
 }
